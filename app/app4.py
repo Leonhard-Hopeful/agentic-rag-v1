@@ -1,0 +1,277 @@
+import os
+import streamlit as st
+from langchain_groq import ChatGroq
+from langchain_community.document_loaders import DirectoryLoader, TextLoader, PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_community.vectorstores import FAISS
+from langchain_core.tools import tool
+from langchain.agents import create_react_agent, AgentExecutor
+from langchain import hub
+from langchain_core.prompts import PromptTemplate
+from langchain.callbacks.streamlit import StreamlitCallbackHandler
+
+# Design Principles (as a Streamlit developer and Grok UI designer):
+# - Follow MVC-like structure: Model (data/vectorstore), View (Streamlit UI components), Controller (logic for interactions).
+# - UI Design: Clean, modern, Grok-inspired aesthetic – dark theme, intuitive chat interface, minimalistic with focus on usability.
+#   - Enhancements: Gradient text for title, animated grid for suggested questions (with CSS keyframes for fade-in and hover effects).
+# - Responsiveness: Use wide layout, adaptive elements like columns for grid.
+# - User Experience: Secure API key input, easy document upload, streaming for real-time feedback.
+#   - Autofill: When suggested question clicked, directly process as query.
+# - Error Handling: Graceful warnings and caching for performance.
+# - Streaming: Use StreamlitCallbackHandler to stream agent thoughts, actions, and outputs for an engaging, dynamic experience.
+
+# Model: Data handling and core logic
+@st.cache_resource(show_spinner="Loading knowledge base...")
+def load_vectorstore():
+    """Load and process documents into vector store."""
+    # Support both TXT and PDF
+    def loader_func(path):
+        if path.endswith('.pdf'):
+            return PyPDFLoader(path)
+        else:
+            return TextLoader(path)
+    
+    loader = DirectoryLoader("docs/", glob="**/*.[tp][xd][tf]", loader_cls=loader_func, recursive=True)
+    docs = loader.load()
+    
+    if not docs:
+        st.warning("No documents found in 'docs/' folder. Upload some to get started.")
+        return None
+    
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    splits = text_splitter.split_documents(docs)
+    
+    embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+    vectorstore = FAISS.from_documents(splits, embeddings)
+    return vectorstore
+
+# Tool definition (part of Model)
+@tool
+def retrieve_context(query: str) -> str:
+    """Retrieve relevant documents for the query."""
+    if 'vectorstore' not in st.session_state or not st.session_state.vectorstore:
+        return "No knowledge base loaded. Please upload documents."
+    
+    # Use similarity_search_with_score to get docs and scores
+    results = st.session_state.vectorstore.similarity_search_with_score(query, k=3)
+    
+    # Since embeddings are normalized, cosine similarity = 1 - distance/2
+    relevant_docs = []
+    for doc, distance in results:
+        cosine_sim = 1 - (distance / 2)
+        if cosine_sim > 0.5:  # Threshold for relevance; adjust as needed
+            relevant_docs.append(doc)
+    
+    if not relevant_docs:
+        return "Could not find any response based on the available context."
+    
+    # Include source info if available
+    context = "\n\n".join([f"From {doc.metadata.get('source', 'unknown')}: {doc.page_content}" for doc in relevant_docs])
+    return context
+
+# Controller: Agent setup and execution
+def setup_agent(groq_api_key):
+    """Initialize the agent with Groq LLM."""
+    os.environ["GROQ_API_KEY"] = groq_api_key
+    llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0)
+    
+    # Custom ReAct system prompt (crafted as an expert in system prompts)
+    # This prompt encourages step-by-step reasoning, tool usage only when necessary,
+    # handling of no-context cases, and concise, accurate responses.
+    # Included required {tools} and {tool_names} placeholders for compatibility with create_react_agent.
+    # Fixed to avoid "Action: None" by instructing to proceed directly to Final Answer if no tool needed.
+    react_prompt_template = """
+You are an intelligent agent specialized in Retrieval-Augmented Generation (RAG) for document-based queries.
+Your goal is to answer user questions accurately using retrieved context from documents when relevant.
+
+You have access to the following tools:
+
+{tools}
+
+Guidelines:
+- Always think step-by-step before acting.
+- Use the retrieve_context tool ONLY if the query requires specific information from the documents.
+- If you can answer the query without retrieving context (e.g., general knowledge questions), proceed directly to "Thought: I now know the final answer" and provide the Final Answer.
+- Do NOT output "Action: None" or any invalid action. Only use Action for actual tool calls.
+- If the observation from the tool indicates "Could not find any response based on the available context." or similar, reflect that in your final answer and suggest the user upload relevant documents.
+- Do not hallucinate; base answers on retrieved context or general knowledge if no context is found.
+- Keep responses concise, factual, and directly addressing the query.
+
+Use this exact format for your responses:
+
+Question: the input question you must answer
+Thought: you should always think about what to do next
+Action: the action to take, should be one of [{tool_names}]
+Action Input: input to the action (a string query for retrieval)
+Observation: the result of the action
+... (Thought/Action/Action Input/Observation can repeat as needed)
+Thought: I now know the final answer
+Final Answer: the final answer to the original input question
+
+Begin!
+
+Question: {input}
+Thought: {agent_scratchpad}
+"""
+    prompt = PromptTemplate.from_template(react_prompt_template)
+    
+    tools = [retrieve_context]
+    agent = create_react_agent(llm, tools, prompt)
+    return AgentExecutor(agent=agent, tools=tools, verbose=True, handle_parsing_errors=True)
+
+def run_query(agent_executor, query, container):
+    """Execute the query with streaming."""
+    callback = StreamlitCallbackHandler(container, expand_new_thoughts=True, collapse_completed_thoughts=True)
+    response = agent_executor.invoke({"input": query}, {"callbacks": [callback]})
+    return response["output"]
+
+# View: UI rendering
+def render_sidebar():
+    """Sidebar for settings and uploads."""
+    with st.sidebar:
+        st.markdown("### Settings")
+        st.session_state.groq_api_key = st.text_input(
+            "Groq API Key", 
+            type="password", 
+            value=st.session_state.get('groq_api_key', ''),
+            help="Enter your Groq API key (free tier available)."
+        )
+        
+        st.markdown("### Upload Documents")
+        uploaded_files = st.file_uploader("Upload TXT or PDF files", accept_multiple_files=True, type=['txt', 'pdf'])
+        if uploaded_files:
+            os.makedirs("docs", exist_ok=True)
+            for file in uploaded_files:
+                with open(os.path.join("docs", file.name), "wb") as f:
+                    f.write(file.getbuffer())
+            st.session_state.vectorstore = load_vectorstore()  # Reload after upload
+            st.success("Documents uploaded and processed!")
+        
+        if st.button("Reload Knowledge Base"):
+            st.session_state.vectorstore = load_vectorstore()
+        
+        st.markdown("---")
+        st.markdown("**Powered by Groq & LangChain**")
+        st.markdown("Grok-inspired UI: Fast, intuitive, streaming responses.")
+
+def render_suggested_questions():
+    """Render animated grid of common questions that trigger query when clicked."""
+    common_questions = [
+        "What is agentic RAG?",
+        "How does it differ from basic RAG?",
+        "Give an example of agentic RAG.",
+        "What are the benefits of using RAG?",
+        "How to build a simple RAG system?",
+        "Explain ReAct agents."
+    ]
+    
+    st.markdown("### Suggested Questions")
+    cols = st.columns(3)
+    for i, question in enumerate(common_questions):
+        with cols[i % 3]:
+            if st.button(question, key=f"suggest_{i}"):
+                process_query(question)
+    
+    # CSS for animation: fade-in and hover scale
+    st.markdown("""
+        <style>
+            div.element-container button {
+                background-color: #2d2d2d;
+                color: #ffffff;
+                border: 1px solid #007bff;
+                border-radius: 8px;
+                padding: 10px;
+                margin: 5px 0;
+                width: 100%;
+                animation: fadeIn 1s ease-in-out;
+                transition: transform 0.3s;
+            }
+            div.element-container button:hover {
+                transform: scale(1.05);
+            }
+            @keyframes fadeIn {
+                from { opacity: 0; transform: translateY(10px); }
+                to { opacity: 1; transform: translateY(0); }
+            }
+        </style>
+    """, unsafe_allow_html=True)
+
+def process_query(query):
+    """Process and run the query."""
+    st.session_state.messages.append({"role": "user", "content": query})
+    with st.chat_message("user"):
+        st.markdown(query)
+    
+    with st.chat_message("assistant"):
+        message_container = st.container()
+        if "groq_api_key" in st.session_state and st.session_state.groq_api_key:
+            agent_executor = setup_agent(st.session_state.groq_api_key)
+            final_output = run_query(agent_executor, query, message_container)
+            message_container.markdown("**Final Answer:**\n" + final_output)
+            st.session_state.messages.append({"role": "assistant", "content": final_output})
+        else:
+            error_msg = "Please enter your Groq API key in the sidebar."
+            message_container.error(error_msg)
+            st.session_state.messages.append({"role": "assistant", "content": error_msg})
+
+def render_main():
+    """Main chat interface."""
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+    
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+    
+    render_suggested_questions()
+    
+    query = st.chat_input("Ask about your documents...")
+    if query:
+        process_query(query)
+
+# Main app entry
+if __name__ == "__main__":
+    # Apply Grok-like dark theme via custom CSS
+    st.markdown("""
+        <style>
+            .stApp {
+                background-color: #1e1e1e;
+                color: #ffffff;
+            }
+            .stTextInput > div > div > input {
+                background-color: #2d2d2d;
+                color: #ffffff;
+            }
+            .stButton > button {
+                background-color: #007bff;
+                color: white;
+            }
+            .stAlert {
+                background-color: #343a40;
+            }
+            /* Chat bubbles */
+            [data-testid="stMarkdownContainer"] {
+                color: #ffffff;
+            }
+        </style>
+    """, unsafe_allow_html=True)
+    
+    render_sidebar()
+    
+    # Gradient title
+    st.markdown("""
+        <h1 style="background: -webkit-linear-gradient(45deg, #007bff, #00ff00); -webkit-background-clip: text; -webkit-text-fill-color: transparent;">
+            Agentic RAG Explorer
+        </h1>
+    """, unsafe_allow_html=True)
+    st.markdown("Query your documents with an intelligent agent. Upload files, ask questions, and watch the reasoning stream in real-time.")
+    
+    # Load vectorstore if not present
+    if 'vectorstore' not in st.session_state:
+        st.session_state.vectorstore = load_vectorstore()
+    
+    if 'groq_api_key' not in st.session_state:
+        st.session_state.groq_api_key = ""
+    
+    render_main()
